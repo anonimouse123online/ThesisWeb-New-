@@ -316,21 +316,31 @@ const haversineMeters = (
 const findMatchingProjectSite = (
   lat: number,
   lng: number,
-  sites: ProjectSiteRef[]
+  sites: ProjectSiteRef[],
+  excludeProjectName?: string | null
 ): MatchedSiteInfo | null => {
   if (!Number.isFinite(lat) || !Number.isFinite(lng) || sites.length === 0) {
     return null;
   }
 
+  const excludedClean =
+    typeof excludeProjectName === "string"
+      ? excludeProjectName.trim().toLowerCase()
+      : "";
+
   let bestMatch: MatchedSiteInfo | null = null;
   for (const site of sites) {
     const name = typeof site.name === "string" ? site.name.trim() : "";
+    if (!name || (excludedClean && name.toLowerCase() === excludedClean)) {
+      continue;
+    }
+
     const siteLat = Number(site.geofence_latitude);
     const siteLng = Number(site.geofence_longitude);
     const radiusRaw = Number(site.geofence_radius);
     const radius = Number.isFinite(radiusRaw) && radiusRaw > 0 ? radiusRaw : 100;
 
-    if (!name || !Number.isFinite(siteLat) || !Number.isFinite(siteLng)) {
+    if (!Number.isFinite(siteLat) || !Number.isFinite(siteLng)) {
       continue;
     }
 
@@ -2224,11 +2234,25 @@ const TimeLog: React.FC = () => {
                                                             ? findMatchingProjectSite(
                                                                 parseFloat(coords.lat),
                                                                 parseFloat(coords.lng),
-                                                                projectSites
+                                                                projectSites,
+                                                                log.projectName
                                                               )
                                                             : null;
-                                                          const displayTimedOutSite = matchedSite
-                                                            ? `Inside "${matchedSite.name}"${resolvedPlace ? ` — ${resolvedPlace}` : matchedSite.location ? ` — ${matchedSite.location}` : ""}`
+                                                          const noteSitePrefix =
+                                                            !matchedSite &&
+                                                            alert.timedOutLocation &&
+                                                            alert.timedOutLocation.includes(" — ")
+                                                              ? alert.timedOutLocation.split(" — ")[0].trim()
+                                                              : null;
+                                                          const resolvedSiteName =
+                                                            matchedSite?.name ||
+                                                            (noteSitePrefix &&
+                                                            noteSitePrefix.toLowerCase() !==
+                                                              (log.projectName || "").trim().toLowerCase()
+                                                              ? noteSitePrefix
+                                                              : null);
+                                                          const displayTimedOutSite = resolvedSiteName
+                                                            ? `${resolvedSiteName}${resolvedPlace ? ` — ${resolvedPlace}` : matchedSite?.location ? ` — ${matchedSite.location}` : ""}`
                                                             : resolvedPlace || timedOutPlace;
                                                           const distanceMatch = meta.geofence?.match(/\(([^)]+)\)/);
                                                           const distanceBadge = !meta.isGeofenceVerified && distanceMatch
@@ -2261,6 +2285,22 @@ const TimeLog: React.FC = () => {
                                                               }}
                                                             >
                                                               <span>Outside Geofencing Zone</span>
+                                                              {isStillOutside && resolvedSiteName && (
+                                                                <span
+                                                                  style={{
+                                                                    fontSize: "10px",
+                                                                    fontWeight: 700,
+                                                                    background: "#9f1239",
+                                                                    color: "#ffffff",
+                                                                    padding: "2px 7px",
+                                                                    borderRadius: "999px",
+                                                                    textTransform: "none",
+                                                                    letterSpacing: "0",
+                                                                  }}
+                                                                >
+                                                                  Timed Out at {resolvedSiteName}
+                                                                </span>
+                                                              )}
                                                             </div>
 
                                                             <div className="detail-row" style={{ marginTop: "2px" }}>
@@ -2303,7 +2343,9 @@ const TimeLog: React.FC = () => {
                                                                   color: isStillOutside ? "#be123c" : "#065f46",
                                                                 }}
                                                               >
-                                                                {alert.returnTime}
+                                                                {isStillOutside && resolvedSiteName
+                                                                  ? `Still Outside (at ${resolvedSiteName})`
+                                                                  : alert.returnTime}
                                                               </span>
                                                             </div>
 
@@ -2373,8 +2415,27 @@ const TimeLog: React.FC = () => {
                                                                       }}
                                                                     >
                                                                       <span>
-                                                                        {displayTimedOutSite || timedOutPlace}
-                                                                        {coords && (resolvedPlace || matchedSite)
+                                                                        {resolvedSiteName ? (
+                                                                          <>
+                                                                            <span
+                                                                              style={{
+                                                                                display: "inline-block",
+                                                                                background: "#9f1239",
+                                                                                color: "#ffffff",
+                                                                                padding: "1px 7px",
+                                                                                borderRadius: "4px",
+                                                                                marginRight: "6px",
+                                                                                fontSize: "11px",
+                                                                              }}
+                                                                            >
+                                                                              {resolvedSiteName}
+                                                                            </span>
+                                                                            {resolvedPlace || matchedSite?.location || ""}
+                                                                          </>
+                                                                        ) : (
+                                                                          displayTimedOutSite || timedOutPlace
+                                                                        )}
+                                                                        {coords && (resolvedPlace || resolvedSiteName)
                                                                           ? ` (${coords.lat}, ${coords.lng})`
                                                                           : ""}
                                                                       </span>
