@@ -267,7 +267,17 @@ interface GeofenceAlertInfo {
   leftTime: string;
   returnTime: string;
   duration?: string;
+  timedOutLocation?: string;
 }
+
+const extractCoordinates = (
+  value?: string | null
+): { lat: string; lng: string } | null => {
+  if (!value) return null;
+  const match = value.match(/\((-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\)/);
+  if (!match) return null;
+  return { lat: match[1], lng: match[2] };
+};
 
 interface ParsedLogNotes {
   location: string | null;
@@ -337,21 +347,33 @@ const parseLogNotes = (
   let alertExecMatch: RegExpExecArray | null;
   while ((alertExecMatch = alertRegex.exec(text)) !== null) {
     const rawAlertContent = alertExecMatch[1].trim();
-    const leftMatch = rawAlertContent.match(/left(?:\s*at|\s*zone)?[:\s]+([0-9]{1,2}:[0-9]{2}(?:\s*[AaPp][Mm])?)/i);
-    const returnMatch = rawAlertContent.match(/return(?:ed)?(?:\s*at|\s*to\s*(?:site|zone))?[:\s]+([0-9]{1,2}:[0-9]{2}(?:\s*[AaPp][Mm])?)/i);
+    const timedOutAtMatch = rawAlertContent.match(/timed\s*out\s*at[:\s]+(.+)$/i);
+    const timedOutLocation = timedOutAtMatch ? timedOutAtMatch[1].trim() : undefined;
+    const coreAlertContent = timedOutAtMatch
+      ? rawAlertContent.slice(0, timedOutAtMatch.index).trim()
+      : rawAlertContent;
+
+    const leftMatch = coreAlertContent.match(/left(?:\s*at|\s*zone)?[:\s]+([0-9]{1,2}:[0-9]{2}(?:\s*[AaPp][Mm])?)/i);
+    const returnMatch = coreAlertContent.match(/return(?:ed)?(?:\s*at|\s*to\s*(?:site|zone))?[:\s]+([0-9]{1,2}:[0-9]{2}(?:\s*[AaPp][Mm])?)/i);
 
     const leftTime = leftMatch ? leftMatch[1].trim() : "";
-    const returnTime = returnMatch ? returnMatch[1].trim() : (rawAlertContent.toLowerCase().includes("outside") ? "Still Outside" : "—");
+    const returnTime = returnMatch
+      ? returnMatch[1].trim()
+      : (coreAlertContent.toLowerCase().includes("outside") || Boolean(timedOutLocation))
+        ? "Still Outside"
+        : "—";
 
     if (leftTime || returnTime !== "—") {
       geofenceAlerts.push({
         leftTime: leftTime || "Recorded Outside",
-        returnTime: returnTime,
+        returnTime,
+        timedOutLocation,
       });
     } else {
       geofenceAlerts.push({
-        leftTime: rawAlertContent,
+        leftTime: coreAlertContent,
         returnTime: "—",
+        timedOutLocation,
       });
     }
   }
@@ -1969,7 +1991,16 @@ const TimeLog: React.FC = () => {
 
                                                     {meta.geofenceAlerts.length > 0 ? (
                                                       <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-                                                        {meta.geofenceAlerts.map((alert, idx) => (
+                                                        {meta.geofenceAlerts.map((alert, idx) => {
+                                                          const isStillOutside = alert.returnTime.toLowerCase().includes("outside");
+                                                          const timedOutPlace = alert.timedOutLocation || (isStillOutside ? meta.location : null);
+                                                          const coords = extractCoordinates(timedOutPlace || meta.location);
+                                                          const distanceMatch = meta.geofence?.match(/\(([^)]+)\)/);
+                                                          const distanceBadge = !meta.isGeofenceVerified && distanceMatch
+                                                            ? `${distanceMatch[1]} outside perimeter`
+                                                            : null;
+
+                                                          return (
                                                           <div
                                                             key={idx}
                                                             style={{
@@ -2023,7 +2054,7 @@ const TimeLog: React.FC = () => {
                                                               <span
                                                                 className="detail-label"
                                                                 style={{
-                                                                  color: "#047857",
+                                                                  color: isStillOutside ? "#be123c" : "#047857",
                                                                   fontWeight: 600,
                                                                   minWidth: "125px",
                                                                 }}
@@ -2034,12 +2065,104 @@ const TimeLog: React.FC = () => {
                                                                 className="detail-value"
                                                                 style={{
                                                                   fontWeight: 700,
-                                                                  color: "#065f46",
+                                                                  color: isStillOutside ? "#be123c" : "#065f46",
                                                                 }}
                                                               >
                                                                 {alert.returnTime}
                                                               </span>
                                                             </div>
+
+                                                            {(isStillOutside || timedOutPlace) && (
+                                                              <div
+                                                                style={{
+                                                                  marginTop: "4px",
+                                                                  paddingTop: "6px",
+                                                                  borderTop: "1px dashed #fda4af",
+                                                                  display: "flex",
+                                                                  flexDirection: "column",
+                                                                  gap: "3px",
+                                                                }}
+                                                              >
+                                                                <div className="detail-row" style={{ alignItems: "flex-start" }}>
+                                                                  <span
+                                                                    className="detail-label"
+                                                                    style={{
+                                                                      color: "#9f1239",
+                                                                      fontWeight: 600,
+                                                                      minWidth: "125px",
+                                                                    }}
+                                                                  >
+                                                                    Assigned Site:
+                                                                  </span>
+                                                                  <span
+                                                                    className="detail-value"
+                                                                    style={{
+                                                                      fontWeight: 700,
+                                                                      color: "#881337",
+                                                                      fontSize: "12px",
+                                                                      wordBreak: "break-word",
+                                                                    }}
+                                                                  >
+                                                                    {log.projectName || "Project Site"}
+                                                                    {distanceBadge && (
+                                                                      <span style={{ fontWeight: 600, color: "#be123c" }}>
+                                                                        {" "}({distanceBadge})
+                                                                      </span>
+                                                                    )}
+                                                                  </span>
+                                                                </div>
+
+                                                                {timedOutPlace && (
+                                                                  <div className="detail-row" style={{ alignItems: "flex-start" }}>
+                                                                    <span
+                                                                      className="detail-label"
+                                                                      style={{
+                                                                        color: "#9f1239",
+                                                                        fontWeight: 600,
+                                                                        minWidth: "125px",
+                                                                      }}
+                                                                    >
+                                                                      Timed Out At:
+                                                                    </span>
+                                                                    <span
+                                                                      className="detail-value"
+                                                                      style={{
+                                                                        fontWeight: 700,
+                                                                        color: "#881337",
+                                                                        fontSize: "12px",
+                                                                        wordBreak: "break-word",
+                                                                        display: "flex",
+                                                                        flexWrap: "wrap",
+                                                                        gap: "6px",
+                                                                        alignItems: "center",
+                                                                      }}
+                                                                    >
+                                                                      <span>{timedOutPlace}</span>
+                                                                      {coords && (
+                                                                        <a
+                                                                          href={`https://www.google.com/maps?q=${coords.lat},${coords.lng}`}
+                                                                          target="_blank"
+                                                                          rel="noopener noreferrer"
+                                                                          style={{
+                                                                            fontSize: "10.5px",
+                                                                            fontWeight: 700,
+                                                                            color: "#9f1239",
+                                                                            background: "#ffffff",
+                                                                            border: "1px solid #fda4af",
+                                                                            borderRadius: "4px",
+                                                                            padding: "1px 6px",
+                                                                            textDecoration: "none",
+                                                                            whiteSpace: "nowrap",
+                                                                          }}
+                                                                        >
+                                                                          View Map ↗
+                                                                        </a>
+                                                                      )}
+                                                                    </span>
+                                                                  </div>
+                                                                )}
+                                                              </div>
+                                                            )}
 
                                                             {alert.duration && (
                                                               <div
@@ -2053,7 +2176,8 @@ const TimeLog: React.FC = () => {
                                                               </div>
                                                             )}
                                                           </div>
-                                                        ))}
+                                                        );
+                                                        })}
                                                       </div>
                                                     ) : (
                                                       <div
