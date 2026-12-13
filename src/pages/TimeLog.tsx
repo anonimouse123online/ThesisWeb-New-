@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import "../components/TimeLog.css";
 import { API_BASE_URL, fetchWithAuth } from "../utils/api";
 import Dropdown, { type DropdownOption } from "../components/Dropdown";
@@ -279,6 +279,139 @@ const extractCoordinates = (
   return { lat: match[1], lng: match[2] };
 };
 
+interface ProjectSiteRef {
+  id?: string | number;
+  name?: string | null;
+  location?: string | null;
+  geofence_latitude?: number | string | null;
+  geofence_longitude?: number | string | null;
+  geofence_radius?: number | string | null;
+}
+
+interface MatchedSiteInfo {
+  name: string;
+  location: string;
+  distanceMeters: number;
+}
+
+const haversineMeters = (
+  lat1: number,
+  lon1: number,
+  lat2: number,
+  lon2: number
+): number => {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const earthRadiusMeters = 6371000;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) *
+      Math.cos(toRad(lat2)) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
+  return 2 * earthRadiusMeters * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+};
+
+const findMatchingProjectSite = (
+  lat: number,
+  lng: number,
+  sites: ProjectSiteRef[]
+): MatchedSiteInfo | null => {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || sites.length === 0) {
+    return null;
+  }
+
+  let bestMatch: MatchedSiteInfo | null = null;
+  for (const site of sites) {
+    const name = typeof site.name === "string" ? site.name.trim() : "";
+    const siteLat = Number(site.geofence_latitude);
+    const siteLng = Number(site.geofence_longitude);
+    const radiusRaw = Number(site.geofence_radius);
+    const radius = Number.isFinite(radiusRaw) && radiusRaw > 0 ? radiusRaw : 100;
+
+    if (!name || !Number.isFinite(siteLat) || !Number.isFinite(siteLng)) {
+      continue;
+    }
+
+    const distanceMeters = haversineMeters(lat, lng, siteLat, siteLng);
+    if (
+      distanceMeters <= radius &&
+      (!bestMatch || distanceMeters < bestMatch.distanceMeters)
+    ) {
+      bestMatch = {
+        name,
+        location: typeof site.location === "string" ? site.location.trim() : "",
+        distanceMeters,
+      };
+    }
+  }
+
+  return bestMatch;
+};
+
+const formatNominatimSiteName = (data: {
+  name?: string;
+  display_name?: string;
+  address?: Record<string, string | undefined>;
+}): string | null => {
+  const addr = data?.address || {};
+  const specific =
+    addr.amenity ||
+    addr.building ||
+    addr.shop ||
+    addr.office ||
+    addr.road ||
+    addr.pedestrian ||
+    addr.footway ||
+    addr.neighbourhood ||
+    data?.name;
+  const area =
+    addr.quarter ||
+    addr.suburb ||
+    addr.village ||
+    addr.hamlet ||
+    addr.city_district;
+  const locality = addr.town || addr.city || addr.municipality;
+  const province = addr.state || addr.province;
+
+  const seen = new Set<string>();
+  const parts: string[] = [];
+  for (const candidate of [specific, area, locality, province]) {
+    const clean = typeof candidate === "string" ? candidate.trim() : "";
+    if (clean && !seen.has(clean.toLowerCase())) {
+      seen.add(clean.toLowerCase());
+      parts.push(clean);
+    }
+  }
+
+  if (parts.length > 0) {
+    return parts.join(", ");
+  }
+
+  if (typeof data?.display_name === "string" && data.display_name.trim()) {
+    return data.display_name
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 4)
+      .join(", ");
+  }
+
+  return null;
+};
+
+const formatResolvedLocation = (
+  locationText: string | null,
+  resolvedMap: Record<string, string>
+): string | null => {
+  if (!locationText) return null;
+  const coords = extractCoordinates(locationText);
+  if (!coords) return locationText;
+  const resolved = resolvedMap[`${coords.lat},${coords.lng}`];
+  return resolved ? `${resolved} (${coords.lat}, ${coords.lng})` : locationText;
+};
+
 interface ParsedLogNotes {
   location: string | null;
   geofence: string | null;
@@ -446,6 +579,14 @@ const TimeLog: React.FC = () => {
   const [error, setError] =
     useState<string | null>(null);
 
+  const [projectSites, setProjectSites] =
+    useState<ProjectSiteRef[]>([]);
+
+  const [resolvedPlaceNames, setResolvedPlaceNames] =
+    useState<Record<string, string>>({});
+
+  const inFlightCoordsRef = useRef<Set<string>>(new Set());
+
   // ==========================================================
   // FILTERS
   // ==========================================================
@@ -500,15 +641,97 @@ const TimeLog: React.FC = () => {
     fetchLogs();
   }, []);
 
+  useEffect(() => {
+    if (expandedLogs.length === 0 || logs.length === 0) return;
+
+    const expandedSet = new Set(expandedLogs.map(String));
+    const coordsToResolve: Array<{ key: string; lat: string; lng: string }> = [];
+    const seenKeys = new Set<string>();
+
+    for (const log of logs) {
+      if (!expandedSet.has(String(log.id))) continue;
+      const meta = parseLogNotes(log.additionalNotes);
+      const candidates: Array<string | null | undefined> = [meta.location];
+      for (const alert of meta.geofenceAlerts) {
+        candidates.push(alert.timedOutLocation);
+      }
+
+      for (const candidate of candidates) {
+        const coords = extractCoordinates(candidate);
+        if (!coords) continue;
+        const key = `${coords.lat},${coords.lng}`;
+        if (
+          !seenKeys.has(key) &&
+          !resolvedPlaceNames[key] &&
+          !inFlightCoordsRef.current.has(key)
+        ) {
+          seenKeys.add(key);
+          coordsToResolve.push({ key, lat: coords.lat, lng: coords.lng });
+        }
+      }
+    }
+
+    if (coordsToResolve.length === 0) return;
+
+    let cancelled = false;
+    const resolveSequentially = async () => {
+      for (const item of coordsToResolve) {
+        if (cancelled) break;
+        inFlightCoordsRef.current.add(item.key);
+        try {
+          const res = await fetch(
+            `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(
+              item.lat
+            )}&lon=${encodeURIComponent(item.lng)}&zoom=18&addressdetails=1`
+          );
+          if (!res.ok) continue;
+          const data = await res.json();
+          const formattedName = formatNominatimSiteName(data);
+          if (!cancelled && formattedName) {
+            setResolvedPlaceNames((prev) =>
+              prev[item.key] ? prev : { ...prev, [item.key]: formattedName }
+            );
+          }
+        } catch {
+          // Non-fatal: keep raw coordinate label if reverse geocoding is unavailable
+        } finally {
+          inFlightCoordsRef.current.delete(item.key);
+        }
+      }
+    };
+
+    resolveSequentially();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [expandedLogs, logs, resolvedPlaceNames]);
+
   const fetchLogs = async () => {
     try {
       setLoading(true);
       setError(null);
 
-      const res =
-        await fetchWithAuth(
-          `${BACKEND_URL}/timelogs`
-        );
+      const [res, projectsRes] = await Promise.all([
+        fetchWithAuth(`${BACKEND_URL}/timelogs`),
+        fetchWithAuth(`${BACKEND_URL}/projects`).catch(() => null),
+      ]);
+
+      if (projectsRes && projectsRes.ok) {
+        try {
+          const projJson = await projectsRes.json();
+          const projList: ProjectSiteRef[] = Array.isArray(projJson)
+            ? projJson
+            : Array.isArray(projJson?.data)
+            ? projJson.data
+            : Array.isArray(projJson?.projects)
+            ? projJson.projects
+            : [];
+          setProjectSites(projList);
+        } catch {
+          // Non-fatal if project geofence coordinates fail to parse
+        }
+      }
 
       if (!res.ok) {
         let message =
@@ -1813,7 +2036,7 @@ const TimeLog: React.FC = () => {
                                                             fontSize: "12px",
                                                           }}
                                                         >
-                                                          {meta.location}
+                                                          {formatResolvedLocation(meta.location, resolvedPlaceNames) || meta.location}
                                                         </span>
                                                       </div>
                                                     )}
@@ -1995,6 +2218,18 @@ const TimeLog: React.FC = () => {
                                                           const isStillOutside = alert.returnTime.toLowerCase().includes("outside");
                                                           const timedOutPlace = alert.timedOutLocation || (isStillOutside ? meta.location : null);
                                                           const coords = extractCoordinates(timedOutPlace || meta.location);
+                                                          const coordKey = coords ? `${coords.lat},${coords.lng}` : null;
+                                                          const resolvedPlace = coordKey ? resolvedPlaceNames[coordKey] : undefined;
+                                                          const matchedSite = coords
+                                                            ? findMatchingProjectSite(
+                                                                parseFloat(coords.lat),
+                                                                parseFloat(coords.lng),
+                                                                projectSites
+                                                              )
+                                                            : null;
+                                                          const displayTimedOutSite = matchedSite
+                                                            ? `Inside "${matchedSite.name}"${resolvedPlace ? ` — ${resolvedPlace}` : matchedSite.location ? ` — ${matchedSite.location}` : ""}`
+                                                            : resolvedPlace || timedOutPlace;
                                                           const distanceMatch = meta.geofence?.match(/\(([^)]+)\)/);
                                                           const distanceBadge = !meta.isGeofenceVerified && distanceMatch
                                                             ? `${distanceMatch[1]} outside perimeter`
@@ -2112,7 +2347,7 @@ const TimeLog: React.FC = () => {
                                                                   </span>
                                                                 </div>
 
-                                                                {timedOutPlace && (
+                                                                {(displayTimedOutSite || timedOutPlace) && (
                                                                   <div className="detail-row" style={{ alignItems: "flex-start" }}>
                                                                     <span
                                                                       className="detail-label"
@@ -2122,7 +2357,7 @@ const TimeLog: React.FC = () => {
                                                                         minWidth: "125px",
                                                                       }}
                                                                     >
-                                                                      Timed Out At:
+                                                                      Timed Out Site:
                                                                     </span>
                                                                     <span
                                                                       className="detail-value"
@@ -2137,7 +2372,12 @@ const TimeLog: React.FC = () => {
                                                                         alignItems: "center",
                                                                       }}
                                                                     >
-                                                                      <span>{timedOutPlace}</span>
+                                                                      <span>
+                                                                        {displayTimedOutSite || timedOutPlace}
+                                                                        {coords && (resolvedPlace || matchedSite)
+                                                                          ? ` (${coords.lat}, ${coords.lng})`
+                                                                          : ""}
+                                                                      </span>
                                                                       {coords && (
                                                                         <a
                                                                           href={`https://www.google.com/maps?q=${coords.lat},${coords.lng}`}
